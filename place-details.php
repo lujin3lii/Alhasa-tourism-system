@@ -397,9 +397,11 @@ if (
 
                         <video
                             class="details-image"
-                            controls
+                            autoplay
+                            muted
+                            loop
                             playsinline
-                            preload="metadata">
+                            preload="auto">
 
                             <source src="<?= e($video) ?>" type="video/mp4">
 
