@@ -4,6 +4,14 @@ require_once 'db.php';
 
 $errorMessage = '';
 
+$allowedTypes = [
+    'entertainment',
+    'restaurants',
+    'cafes',
+    'markets',
+    'hotels'
+];
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $ownerName = trim($_POST['owner_name'] ?? '');
@@ -18,15 +26,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $confirmPassword = $_POST['confirm_password'] ?? '';
 
     if (
-        $ownerName === '' || $businessName === '' ||
-        $email === '' || $phone === '' ||
-        $businessType === '' || $businessSize === '' ||
-        $businessLocation === '' || $password === ''
+        $ownerName === '' ||
+        $businessName === '' ||
+        $email === '' ||
+        $phone === '' ||
+        $businessType === '' ||
+        $businessSize === '' ||
+        $businessLocation === '' ||
+        $password === ''
     ) {
         $errorMessage = 'Please fill in all required fields.';
 
     } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
         $errorMessage = 'Please enter a valid email address.';
+
+    } elseif (!in_array($businessType, $allowedTypes, true)) {
+        $errorMessage = 'Please select a valid business type.';
 
     } elseif (strlen($password) < 8) {
         $errorMessage = 'Password must be at least 8 characters.';
@@ -36,7 +51,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     } else {
 
-        // Check existing email
+        // Check if the email is already registered
         $checkStmt = $conn->prepare(
             "SELECT Business_Owner_ID
              FROM business_owners
@@ -45,15 +60,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         );
 
         if (!$checkStmt) {
-            $errorMessage = 'Database error: ' . $conn->error;
+            error_log("Email Check Error: " . $conn->error);
+            $errorMessage = 'Something went wrong. Please try again.';
+
         } else {
 
             $checkStmt->bind_param("s", $email);
-            $checkStmt->execute();
-            $checkStmt->store_result();
 
-            if ($checkStmt->num_rows > 0) {
-                $errorMessage = 'This email is already registered.';
+            if (!$checkStmt->execute()) {
+                error_log("Email Check Execution Error: " . $checkStmt->error);
+                $errorMessage = 'Something went wrong. Please try again.';
+
+            } else {
+
+                $checkStmt->store_result();
+
+                if ($checkStmt->num_rows > 0) {
+                    $errorMessage = 'This email is already registered.';
+                }
             }
 
             $checkStmt->close();
@@ -66,11 +90,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 PASSWORD_DEFAULT
             );
 
+            $transactionStarted = false;
+
             try {
 
-                $conn->begin_transaction();
+                // Start transaction
+                if (!$conn->begin_transaction()) {
+                    throw new Exception('Could not start transaction.');
+                }
+
+                $transactionStarted = true;
 
                 // Save business owner information
+                // Phone is saved in business_owners only
                 $ownerStmt = $conn->prepare(
                     "INSERT INTO business_owners
                     (Name, Email, Password, Phone)
@@ -94,7 +126,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
 
                 $businessOwnerID = $conn->insert_id;
+
                 $ownerStmt->close();
+
+                if (!$businessOwnerID) {
+                    throw new Exception('Business owner ID was not created.');
+                }
 
                 // Save business information
                 $placeStmt = $conn->prepare(
@@ -124,13 +161,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 $placeStmt->close();
 
-                // Save session
+                // Confirm saving
+                if (!$conn->commit()) {
+                    throw new Exception('Could not commit transaction.');
+                }
+
+                $transactionStarted = false;
+
+                // Save session information
                 $_SESSION['business_owner_id'] = $businessOwnerID;
                 $_SESSION['business_owner_name'] = $ownerName;
                 $_SESSION['business_owner_email'] = $email;
                 $_SESSION['business_owner_phone'] = $phone;
-
-                $conn->commit();
 
                 // Redirect to Business Owner Home
                 header("Location: business-owner-index.php");
@@ -138,15 +180,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             } catch (Throwable $e) {
 
-                $conn->rollback();
+                if ($transactionStarted) {
+                    $conn->rollback();
+                }
 
                 error_log(
                     "Business Registration Error: " .
                     $e->getMessage()
                 );
 
-                $errorMessage = 'Registration failed: ' .
-                    $e->getMessage();
+                $errorMessage = 'Registration failed. Please try again.';
             }
         }
     }
@@ -397,7 +440,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             <?php if ($errorMessage !== ''): ?>
                 <div class="registration-error">
-                    <?php echo htmlspecialchars($errorMessage); ?>
+                    <?php echo htmlspecialchars($errorMessage, ENT_QUOTES, 'UTF-8'); ?>
                 </div>
             <?php endif; ?>
 
@@ -419,7 +462,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             name="owner_name"
                             placeholder="Enter your full name"
                             autocomplete="name"
-                            value="<?php echo htmlspecialchars($_POST['owner_name'] ?? ''); ?>"
+                            value="<?php echo htmlspecialchars($_POST['owner_name'] ?? '', ENT_QUOTES, 'UTF-8'); ?>"
                             required
                         >
                     </div>
@@ -433,7 +476,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             id="businessName"
                             name="business_name"
                             placeholder="Enter your business name"
-                            value="<?php echo htmlspecialchars($_POST['business_name'] ?? ''); ?>"
+                            value="<?php echo htmlspecialchars($_POST['business_name'] ?? '', ENT_QUOTES, 'UTF-8'); ?>"
                             required
                         >
                     </div>
@@ -448,7 +491,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             name="email"
                             placeholder="name@example.com"
                             autocomplete="email"
-                            value="<?php echo htmlspecialchars($_POST['email'] ?? ''); ?>"
+                            value="<?php echo htmlspecialchars($_POST['email'] ?? '', ENT_QUOTES, 'UTF-8'); ?>"
                             required
                         >
                     </div>
@@ -463,7 +506,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             name="phone"
                             placeholder="Enter your phone number"
                             autocomplete="tel"
-                            value="<?php echo htmlspecialchars($_POST['phone'] ?? ''); ?>"
+                            value="<?php echo htmlspecialchars($_POST['phone'] ?? '', ENT_QUOTES, 'UTF-8'); ?>"
                             required
                         >
                     </div>
@@ -477,25 +520,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <?php echo empty($_POST['business_type']) ? 'selected' : ''; ?>>
                                 Select business type
                             </option>
-                            <option value="local-food-products"
-                                <?php echo (($_POST['business_type'] ?? '') === 'local-food-products') ? 'selected' : ''; ?>>
-                                Local Food &amp; Products
+
+                            <option value="entertainment"
+                                <?php echo (($_POST['business_type'] ?? '') === 'entertainment') ? 'selected' : ''; ?>>
+                                Entertainment
                             </option>
-                            <option value="handicrafts-artisans"
-                                <?php echo (($_POST['business_type'] ?? '') === 'handicrafts-artisans') ? 'selected' : ''; ?>>
-                                Handicrafts &amp; Artisans
+
+                            <option value="restaurants"
+                                <?php echo (($_POST['business_type'] ?? '') === 'restaurants') ? 'selected' : ''; ?>>
+                                Restaurants
                             </option>
-                            <option value="tourism-experiences"
-                                <?php echo (($_POST['business_type'] ?? '') === 'tourism-experiences') ? 'selected' : ''; ?>>
-                                Tourism Experiences
+
+                            <option value="cafes"
+                                <?php echo (($_POST['business_type'] ?? '') === 'cafes') ? 'selected' : ''; ?>>
+                                Cafés
                             </option>
-                            <option value="events-activities"
-                                <?php echo (($_POST['business_type'] ?? '') === 'events-activities') ? 'selected' : ''; ?>>
-                                Events &amp; Activities
+
+                            <option value="markets"
+                                <?php echo (($_POST['business_type'] ?? '') === 'markets') ? 'selected' : ''; ?>>
+                                Markets
                             </option>
-                            <option value="other"
-                                <?php echo (($_POST['business_type'] ?? '') === 'other') ? 'selected' : ''; ?>>
-                                Other
+
+                            <option value="hotels"
+                                <?php echo (($_POST['business_type'] ?? '') === 'hotels') ? 'selected' : ''; ?>>
+                                Hotels
                             </option>
                         </select>
                     </div>
@@ -533,7 +581,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             id="businessLocation"
                             name="business_location"
                             placeholder="Enter the city or address in Al-Ahsa"
-                            value="<?php echo htmlspecialchars($_POST['business_location'] ?? ''); ?>"
+                            value="<?php echo htmlspecialchars($_POST['business_location'] ?? '', ENT_QUOTES, 'UTF-8'); ?>"
                             required
                         >
                     </div>
@@ -546,7 +594,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             id="description"
                             name="description"
                             placeholder="Briefly describe your products or services"
-                        ><?php echo htmlspecialchars($_POST['description'] ?? ''); ?></textarea>
+                        ><?php echo htmlspecialchars($_POST['description'] ?? '', ENT_QUOTES, 'UTF-8'); ?></textarea>
                         <span class="hint">
                             A short description helps visitors understand your business.
                         </span>

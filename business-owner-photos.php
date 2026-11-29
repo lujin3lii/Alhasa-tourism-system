@@ -2,6 +2,7 @@
 session_start();
 require_once __DIR__ . '/db.php';
 
+/* Check Business Owner Login */
 if (empty($_SESSION['business_owner_id'])) {
     header('Location: business-owner-login.php');
     exit;
@@ -13,33 +14,53 @@ $ownerName = $_SESSION['business_owner_name'] ?? 'My Account';
 $uploadMessage = '';
 $messageType = 'success';
 
-/* CSRF protection */
+$photos = [];
+
+/* CSRF Protection */
 if (empty($_SESSION['photo_upload_token'])) {
     $_SESSION['photo_upload_token'] = bin2hex(random_bytes(32));
 }
 
-/* Create the photo table if it does not exist */
-$conn->query("
+/* Create Photo Table */
+$tableReady = false;
+
+$createTable = "
     CREATE TABLE IF NOT EXISTS business_owner_photos (
         photo_id INT AUTO_INCREMENT PRIMARY KEY,
         business_owner_id INT NOT NULL,
         photo_path VARCHAR(500) NOT NULL,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )
-");
+";
 
-/* Handle photo uploads */
+if ($conn->query($createTable)) {
+    $tableReady = true;
+} else {
+    error_log('Photo table error: ' . $conn->error);
+    $uploadMessage = 'Unable to access the photo gallery. Please try again later.';
+    $messageType = 'error';
+}
+
+/* Handle Photo Upload */
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['upload_photos'])) {
 
-    if (
+    if (!$tableReady) {
+        $uploadMessage = 'The photo gallery is currently unavailable.';
+        $messageType = 'error';
+
+    } elseif (
         empty($_POST['photo_upload_token']) ||
-        !hash_equals($_SESSION['photo_upload_token'], $_POST['photo_upload_token'])
+        !hash_equals(
+            $_SESSION['photo_upload_token'],
+            $_POST['photo_upload_token']
+        )
     ) {
         $uploadMessage = 'Invalid request. Please refresh the page and try again.';
         $messageType = 'error';
 
     } elseif (
         !isset($_FILES['business_photos']) ||
+        !isset($_FILES['business_photos']['name']) ||
         empty($_FILES['business_photos']['name'][0])
     ) {
         $uploadMessage = 'Please select at least one photo.';
@@ -47,11 +68,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['upload_photos'])) {
 
     } else {
 
-        $uploadDirectory = __DIR__ . '/uploads/business-photos/';
+        $uploadDirectory = __DIR__ . '/images/uploads/business-photos/';
 
-        if (!is_dir($uploadDirectory)) {
-            mkdir($uploadDirectory, 0755, true);
-        }
+        $files = $_FILES['business_photos'];
+        $totalFiles = count($files['name']);
+
+        $uploadedCount = 0;
+        $errors = [];
+
+        // Stores the last successfully uploaded image path
+        $latestUploadedPath = '';
 
         $allowedTypes = [
             'image/jpeg' => 'jpg',
@@ -62,112 +88,228 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['upload_photos'])) {
         $maxFileSize = 5 * 1024 * 1024;
         $maxFiles = 10;
 
-        $files = $_FILES['business_photos'];
-        $totalFiles = count($files['name']);
-        $uploadedCount = 0;
-        $errors = [];
-
+        /* Check Number of Files */
         if ($totalFiles > $maxFiles) {
+
             $errors[] = 'You can upload a maximum of 10 photos at a time.';
+
+        } elseif (!is_dir($uploadDirectory) &&
+                  !mkdir($uploadDirectory, 0755, true) &&
+                  !is_dir($uploadDirectory)) {
+
+            $errors[] = 'Unable to create the photo upload folder.';
+
+        } elseif (!is_writable($uploadDirectory)) {
+
+            $errors[] = 'The photo upload folder is not writable.';
+
         } else {
 
-            $checkImage = finfo_open(FILEINFO_MIME_TYPE);
+            $fileInfo = finfo_open(FILEINFO_MIME_TYPE);
 
-            for ($i = 0; $i < $totalFiles; $i++) {
+            if ($fileInfo === false) {
 
-                if ($files['error'][$i] !== UPLOAD_ERR_OK) {
-                    $errors[] = 'One of the photos could not be uploaded.';
-                    continue;
-                }
+                $errors[] = 'Unable to check the selected image files.';
 
-                if ($files['size'][$i] > $maxFileSize) {
-                    $errors[] = 'Each photo must be 5 MB or smaller.';
-                    continue;
-                }
+            } else {
 
-                $mimeType = finfo_file($checkImage, $files['tmp_name'][$i]);
+                $stmt = $conn->prepare("
+                    INSERT INTO business_owner_photos
+                    (business_owner_id, photo_path)
+                    VALUES (?, ?)
+                ");
 
-                if (!isset($allowedTypes[$mimeType])) {
-                    $errors[] = 'Only JPG, PNG, and WEBP images are allowed.';
-                    continue;
-                }
+                if (!$stmt) {
 
-                if (getimagesize($files['tmp_name'][$i]) === false) {
-                    $errors[] = 'An invalid image file was selected.';
-                    continue;
-                }
+                    $errors[] = 'Could not prepare the photo information.';
 
-                $extension = $allowedTypes[$mimeType];
-                $fileName = bin2hex(random_bytes(16)) . '.' . $extension;
+                } else {
 
-                $destination = $uploadDirectory . $fileName;
-                $relativePath = 'uploads/business-photos/' . $fileName;
+                    for ($i = 0; $i < $totalFiles; $i++) {
 
-                if (move_uploaded_file($files['tmp_name'][$i], $destination)) {
+                        $fileError = $files['error'][$i] ?? UPLOAD_ERR_NO_FILE;
 
-                    $stmt = $conn->prepare("
-                        INSERT INTO business_owner_photos
-                        (business_owner_id, photo_path)
-                        VALUES (?, ?)
-                    ");
+                        if ($fileError !== UPLOAD_ERR_OK) {
 
-                    if ($stmt) {
+                            if ($fileError === UPLOAD_ERR_INI_SIZE ||
+                                $fileError === UPLOAD_ERR_FORM_SIZE) {
+                                $errors[] = 'A selected photo is too large.';
+                            } else {
+                                $errors[] = 'One of the photos could not be uploaded.';
+                            }
+
+                            continue;
+                        }
+
+                        $temporaryFile = $files['tmp_name'][$i] ?? '';
+                        $fileSize = (int) ($files['size'][$i] ?? 0);
+
+                        if (
+                            empty($temporaryFile) ||
+                            !is_uploaded_file($temporaryFile)
+                        ) {
+                            $errors[] = 'An invalid file was selected.';
+                            continue;
+                        }
+
+                        if ($fileSize <= 0 || $fileSize > $maxFileSize) {
+                            $errors[] = 'Each photo must be larger than 0 bytes and 5 MB or smaller.';
+                            continue;
+                        }
+
+                        /* Check Actual File Type */
+                        $mimeType = finfo_file($fileInfo, $temporaryFile);
+
+                        if (!isset($allowedTypes[$mimeType])) {
+                            $errors[] = 'Only JPG, PNG, and WEBP images are allowed.';
+                            continue;
+                        }
+
+                        /* Check That File Is a Valid Image */
+                        $imageInfo = getimagesize($temporaryFile);
+
+                        if (
+                            $imageInfo === false ||
+                            !isset($imageInfo['mime']) ||
+                            $imageInfo['mime'] !== $mimeType
+                        ) {
+                            $errors[] = 'An invalid image file was selected.';
+                            continue;
+                        }
+
+                        /* Generate a Safe Random File Name */
+                        try {
+                            $fileName = bin2hex(random_bytes(16)) .
+                                '.' . $allowedTypes[$mimeType];
+                        } catch (Throwable $e) {
+                            $errors[] = 'Could not generate a file name.';
+                            continue;
+                        }
+
+                        $destination = $uploadDirectory . $fileName;
+                        $relativePath = 'images/uploads/business-photos/' . $fileName;
+
+                        if (!move_uploaded_file($temporaryFile, $destination)) {
+                            $errors[] = 'Could not save an uploaded photo.';
+                            continue;
+                        }
+
+                        /* Save Photo Path in Database */
                         $stmt->bind_param('is', $ownerId, $relativePath);
 
                         if ($stmt->execute()) {
+
                             $uploadedCount++;
+
+                            // Keep the path of the latest successfully uploaded photo
+                            $latestUploadedPath = $relativePath;
+
                         } else {
-                            unlink($destination);
+
+                            if (file_exists($destination)) {
+                                unlink($destination);
+                            }
+
+                            error_log('Photo insert error: ' . $stmt->error);
                             $errors[] = 'A photo could not be saved to the database.';
                         }
-
-                        $stmt->close();
-
-                    } else {
-                        unlink($destination);
-                        $errors[] = 'Could not save photo information.';
                     }
 
-                } else {
-                    $errors[] = 'Could not save an uploaded photo.';
+                    $stmt->close();
                 }
-            }
 
-            finfo_close($checkImage);
+                finfo_close($fileInfo);
+            }
+        }
+
+        /* Update Main Business Image */
+        if ($uploadedCount > 0 && $latestUploadedPath !== '') {
+
+            $imageStmt = $conn->prepare("
+                UPDATE places
+                SET Image = ?
+                WHERE Business_Owner_ID = ?
+            ");
+
+            if ($imageStmt) {
+
+                $imageStmt->bind_param(
+                    'si',
+                    $latestUploadedPath,
+                    $ownerId
+                );
+
+                if (!$imageStmt->execute()) {
+                    error_log('Main business image update error: ' . $imageStmt->error);
+                    $errors[] = 'Photos were uploaded, but the main business image could not be updated.';
+                } elseif ($imageStmt->affected_rows === 0) {
+                    error_log('No business place was updated for owner ID: ' . $ownerId);
+                    $errors[] = 'Photos were uploaded, but no business record was found to update the main image.';
+                }
+
+                $imageStmt->close();
+
+            } else {
+                error_log('Main business image prepare error: ' . $conn->error);
+                $errors[] = 'Photos were uploaded, but the main business image could not be updated.';
+            }
         }
 
         if ($uploadedCount > 0) {
-            $uploadMessage = $uploadedCount . ' photo(s) uploaded successfully.';
+            $uploadMessage = $uploadedCount .
+                ' photo(s) uploaded successfully.';
             $messageType = 'success';
         }
 
         if (!empty($errors)) {
-            $uploadMessage .= ($uploadMessage ? ' ' : '') . implode(' ', array_unique($errors));
+            $errorText = implode(' ', array_unique($errors));
+
+            if ($uploadMessage !== '') {
+                $uploadMessage .= ' ' . $errorText;
+            } else {
+                $uploadMessage = $errorText;
+            }
+
             $messageType = $uploadedCount > 0 ? 'success' : 'error';
         }
     }
 }
 
-/* Fetch this owner's saved photos */
-$photos = [];
+/* Fetch This Owner's Photos Only */
+if ($tableReady) {
 
-$stmt = $conn->prepare("
-    SELECT photo_id, photo_path, created_at
-    FROM business_owner_photos
-    WHERE business_owner_id = ?
-    ORDER BY created_at DESC
-");
+    $stmt = $conn->prepare("
+        SELECT photo_id, photo_path, created_at
+        FROM business_owner_photos
+        WHERE business_owner_id = ?
+        ORDER BY created_at DESC
+    ");
 
-if ($stmt) {
-    $stmt->bind_param('i', $ownerId);
-    $stmt->execute();
-    $result = $stmt->get_result();
+    if ($stmt) {
 
-    while ($row = $result->fetch_assoc()) {
-        $photos[] = $row;
+        $stmt->bind_param('i', $ownerId);
+
+        if ($stmt->execute()) {
+
+            $stmt->bind_result($photoId, $photoPath, $createdAt);
+
+            while ($stmt->fetch()) {
+                $photos[] = [
+                    'photo_id' => $photoId,
+                    'photo_path' => $photoPath,
+                    'created_at' => $createdAt
+                ];
+            }
+
+        } else {
+            error_log('Photo fetch error: ' . $stmt->error);
+        }
+
+        $stmt->close();
+
+    } else {
+        error_log('Photo query error: ' . $conn->error);
     }
-
-    $stmt->close();
 }
 ?>
 
@@ -233,6 +375,7 @@ if ($stmt) {
         .upload-message { margin-bottom: 20px; padding: 14px 16px; border-radius: 10px; font-size: 14px; line-height: 1.7; }
         .upload-message.success { background: #eaf5ec; color: #075b45; border: 1px solid #c9e2ce; }
         .upload-message.error { background: #fff0f0; color: #a12828; border: 1px solid #efcccc; }
+
         @media (max-width:600px) {
             .business-page { padding: 120px 15px 35px; }
             .business-heading h1 { font-size: 26px; }
@@ -247,6 +390,7 @@ if ($stmt) {
         }
     </style>
 </head>
+
 <body>
 
     <!-- Menu Button -->
@@ -295,10 +439,12 @@ if ($stmt) {
             <span class="location-dot"></span>
             DISCOVER AL-AHSA, SAUDI ARABIA
         </div>
+
         <div class="home-account-links">
             <a href="business-owner-account.php" class="home-signup" id="account-button">
                 <?= htmlspecialchars($ownerName, ENT_QUOTES, 'UTF-8') ?>
             </a>
+
             <a href="business-owner-index.php" class="home-small-logo">
                 <img src="images/logo.png" alt="Logo">
             </a>
@@ -308,6 +454,7 @@ if ($stmt) {
     <!-- Main Content -->
     <main class="business-page">
         <div class="business-container">
+
             <header class="business-heading">
                 <span class="business-label">BUSINESS OWNER PORTAL</span>
                 <h1>Manage Photos</h1>
@@ -315,8 +462,10 @@ if ($stmt) {
             </header>
 
             <section class="business-card">
+
                 <div class="business-card-header">
                     <div class="business-icon" aria-hidden="true">▧</div>
+
                     <div class="business-title">
                         <h2>Business Photo Gallery</h2>
                         <p>Select images to preview them before adding them to your gallery.</p>
@@ -334,14 +483,18 @@ if ($stmt) {
                     <h3 class="details-heading">Upload Photos</h3>
 
                     <form method="POST" enctype="multipart/form-data">
-                        <input type="hidden" name="photo_upload_token"
+
+                        <input type="hidden"
+                               name="photo_upload_token"
                                value="<?= htmlspecialchars($_SESSION['photo_upload_token'], ENT_QUOTES, 'UTF-8') ?>">
 
                         <div class="photo-upload-box">
+
                             <p>Choose clear photos of your restaurant, café, shop, or other business. You can select more than one image.</p>
 
                             <div class="business-field">
                                 <label for="business-photos">Select image files</label>
+
                                 <input type="file"
                                        id="business-photos"
                                        name="business_photos[]"
@@ -353,36 +506,59 @@ if ($stmt) {
                             <p>Allowed formats: JPG, PNG, WEBP. Maximum size: 5 MB per photo. Maximum 10 photos per upload.</p>
 
                             <div class="business-actions">
-                                <button type="button" class="business-button" id="preview-photos">▧ Preview Selected Photos</button>
-                                <button type="submit" name="upload_photos" class="business-button">Upload Photos</button>
+                                <button type="button"
+                                        class="business-button"
+                                        id="preview-photos">
+                                    ▧ Preview Selected Photos
+                                </button>
+
+                                <button type="submit"
+                                        name="upload_photos"
+                                        class="business-button">
+                                    Upload Photos
+                                </button>
                             </div>
+
                         </div>
                     </form>
 
                     <h3 class="details-heading" style="margin-top:28px;">Selected Photos</h3>
 
                     <div class="photo-preview-grid" id="photo-preview-grid">
-                        <div class="photo-preview">Your selected photo previews will appear here.</div>
+                        <div class="photo-preview">
+                            Your selected photo previews will appear here.
+                        </div>
                     </div>
 
                     <h3 class="details-heading" style="margin-top:35px;">Uploaded Photos</h3>
 
                     <div class="photo-preview-grid">
+
                         <?php if (empty($photos)): ?>
-                            <div class="photo-preview">No photos have been uploaded yet.</div>
+
+                            <div class="photo-preview">
+                                No photos have been uploaded yet.
+                            </div>
+
                         <?php else: ?>
+
                             <?php foreach ($photos as $photo): ?>
+
                                 <div class="photo-preview">
                                     <div>
                                         <img
                                             src="<?= htmlspecialchars($photo['photo_path'], ENT_QUOTES, 'UTF-8') ?>"
                                             alt="Business photo"
                                             loading="lazy">
+
                                         <div>Uploaded photo</div>
                                     </div>
                                 </div>
+
                             <?php endforeach; ?>
+
                         <?php endif; ?>
+
                     </div>
 
                 </div>
@@ -390,6 +566,7 @@ if ($stmt) {
 
             <section class="business-note">
                 <div class="business-note-icon" aria-hidden="true">ⓘ</div>
+
                 <div>
                     <h3>Photo Tips</h3>
                     <p>Use bright, clear images that represent your business accurately. Uploaded photos are saved to your business owner account.</p>
@@ -402,67 +579,103 @@ if ($stmt) {
                 const previewGrid = document.getElementById("photo-preview-grid");
 
                 previewButton.addEventListener("click", function () {
+
                     previewGrid.innerHTML = "";
 
                     if (!photoInput.files || photoInput.files.length === 0) {
-                        previewGrid.innerHTML = '<div class="photo-preview">Please select at least one image first.</div>';
+                        previewGrid.innerHTML =
+                            '<div class="photo-preview">Please select at least one image first.</div>';
+                        return;
+                    }
+
+                    if (photoInput.files.length > 10) {
+                        previewGrid.innerHTML =
+                            '<div class="photo-preview">You can select a maximum of 10 photos.</div>';
                         return;
                     }
 
                     Array.from(photoInput.files).forEach(function (file) {
-                        if (!file.type.startsWith("image/")) return;
+
+                        if (!file.type.startsWith("image/")) {
+                            return;
+                        }
 
                         const card = document.createElement("div");
                         card.className = "photo-preview";
 
                         const wrapper = document.createElement("div");
                         const image = document.createElement("img");
-                        image.src = URL.createObjectURL(file);
+
+                        const imageURL = URL.createObjectURL(file);
+                        image.src = imageURL;
                         image.alt = file.name;
+
+                        image.onload = function () {
+                            URL.revokeObjectURL(imageURL);
+                        };
 
                         const name = document.createElement("div");
                         name.textContent = file.name;
 
                         wrapper.appendChild(image);
                         wrapper.appendChild(name);
+
                         card.appendChild(wrapper);
                         previewGrid.appendChild(card);
                     });
 
                     if (previewGrid.children.length === 0) {
-                        previewGrid.innerHTML = '<div class="photo-preview">No valid image files were selected.</div>';
+                        previewGrid.innerHTML =
+                            '<div class="photo-preview">No valid image files were selected.</div>';
                     }
                 });
             </script>
+
         </div>
     </main>
 
-    <!-- Al-Ahsa Vision Hub Footer -->
+    <!-- Footer -->
     <footer class="site-footer">
+
         <div class="site-footer-main">
+
             <div class="site-footer-brand">
                 <h3>Al-Ahsa Vision Hub</h3>
                 <p>Discover the beauty, heritage, and experiences of Al-Ahsa.</p>
             </div>
+
             <div class="site-footer-links">
                 <h4>Explore Al-Ahsa</h4>
                 <p>Discover places, restaurants, cafés, and seasonal events.</p>
             </div>
+
             <div class="site-footer-contact">
                 <h4>Our Vision</h4>
                 <p>Making your journey through Al-Ahsa memorable.</p>
             </div>
+
             <div class="site-footer-contact">
                 <h4>Contact Us</h4>
                 <p>05123546798</p>
-                <p><a href="https://www.instagram.com/" target="_blank" rel="noopener noreferrer">◎ Instagram</a></p>
-                <p><a href="https://x.com/" target="_blank" rel="noopener noreferrer">𝕏 X (Twitter)</a></p>
+                <p>
+                    <a href="https://www.instagram.com/" target="_blank" rel="noopener noreferrer">
+                        ◎ Instagram
+                    </a>
+                </p>
+                <p>
+                    <a href="https://x.com/" target="_blank" rel="noopener noreferrer">
+                        𝕏 X (Twitter)
+                    </a>
+                </p>
             </div>
+
         </div>
+
         <div class="site-footer-bottom">
             <p>©️ 2026 Al-Ahsa Vision Hub. All rights reserved.</p>
             <p>Explore Al-Ahsa, experience its beauty.</p>
         </div>
+
     </footer>
 
     <!-- AI Assistant Button -->
@@ -474,7 +687,7 @@ if ($stmt) {
     </button>
 
     <!-- Main JavaScript -->
-<script src="script.js?v=2"></script>
+    <script src="script.js?v=2"></script>
 
 </body>
 </html>

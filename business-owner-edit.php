@@ -5,53 +5,262 @@ require_once 'db.php';
 $ownerID = (int) ($_SESSION['business_owner_id'] ?? 0);
 $ownerName = $_SESSION['business_owner_name'] ?? 'My Account';
 
+$errorMessage = '';
+$successMessage = '';
+
+if ($ownerID <= 0) {
+    header("Location: business-owner-login.php");
+    exit;
+}
+
 $business = [
+    'Place_ID' => 0,
     'Name' => '',
     'Place_Type' => '',
     'Business_Size' => '',
     'Location' => '',
-    'phone' => '',
+    'Phone' => '',
     'Opening_Hours' => '',
-    'Description' => ''
+    'Description' => '',
+    'Short_Description' => ''
 ];
 
-if ($ownerID > 0) {
-    $stmt = $conn->prepare("
-        SELECT Name, Place_Type, Business_Size, Location,
-               phone, Opening_Hours, Description
-        FROM places
-        WHERE Business_Owner_ID = ?
-        LIMIT 1
-    ");
+// Get business information and phone from the correct tables
+$stmt = $conn->prepare("
+    SELECT p.Place_ID, p.Name, p.Place_Type, p.Business_Size,
+           p.Location, bo.Phone, p.Opening_Hours, p.Description,
+           p.Short_Description
+    FROM places p
+    INNER JOIN business_owners bo
+        ON p.Business_Owner_ID = bo.Business_Owner_ID
+    WHERE p.Business_Owner_ID = ?
+    ORDER BY p.Place_ID ASC
+    LIMIT 1
+");
 
-    if ($stmt) {
-        $stmt->bind_param("i", $ownerID);
-        $stmt->execute();
+if (!$stmt) {
+    error_log("Business Fetch Error: " . $conn->error);
+    $errorMessage = 'Unable to load your business information.';
+} else {
+    $stmt->bind_param("i", $ownerID);
 
+    if (!$stmt->execute()) {
+        error_log("Business Fetch Error: " . $stmt->error);
+        $errorMessage = 'Unable to load your business information.';
+    } else {
         $stmt->bind_result(
+            $placeID,
             $name,
             $type,
             $size,
             $location,
             $phone,
             $hours,
-            $description
+            $description,
+            $shortDescription
         );
 
         if ($stmt->fetch()) {
             $business = [
+                'Place_ID' => (int) $placeID,
                 'Name' => $name ?? '',
                 'Place_Type' => $type ?? '',
                 'Business_Size' => $size ?? '',
                 'Location' => $location ?? '',
-                'phone' => $phone ?? '',
+                'Phone' => $phone ?? '',
                 'Opening_Hours' => $hours ?? '',
-                'Description' => $description ?? ''
+                'Description' => $description ?? '',
+                'Short_Description' => $shortDescription ?? ''
             ];
+        } else {
+            $errorMessage = 'No business information was found for this account.';
         }
-
-        $stmt->close();
     }
+
+    $stmt->close();
+}
+
+// Allowed business types
+$allowedTypes = [
+    'entertainment',
+    'restaurants',
+    'cafes',
+    'markets',
+    'hotels'
+];
+
+// Save changes
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $business['Place_ID'] > 0) {
+
+    $businessName = trim($_POST['business-name'] ?? '');
+    $businessType = trim($_POST['business-type'] ?? '');
+    $businessSize = trim($_POST['business-size'] ?? '');
+    $businessLocation = trim($_POST['business-location'] ?? '');
+    $businessPhone = trim($_POST['business-phone'] ?? '');
+    $businessHours = trim($_POST['business-hours'] ?? '');
+    $businessDescription = trim($_POST['business-description'] ?? '');
+    $businessShortDescription = trim($_POST['short-description'] ?? '');
+
+    if (
+        $businessName === '' ||
+        $businessType === '' ||
+        $businessSize === '' ||
+        $businessLocation === '' ||
+        $businessPhone === ''
+    ) {
+        $errorMessage = 'Please fill in all required fields.';
+
+    } elseif (!in_array($businessType, $allowedTypes, true)) {
+        $errorMessage = 'Please select a valid business type.';
+
+    } else {
+
+        $transactionStarted = false;
+
+        try {
+
+            if (!$conn->begin_transaction()) {
+                throw new Exception('Could not start transaction.');
+            }
+
+            $transactionStarted = true;
+
+            // Update business information in places
+            // Phone is intentionally not updated in this table
+            $placeStmt = $conn->prepare("
+                UPDATE places
+                SET Name = ?,
+                    Place_Type = ?,
+                    Business_Size = ?,
+                    Location = ?,
+                    Opening_Hours = ?,
+                    Description = ?,
+                    Short_Description = ?
+                WHERE Place_ID = ?
+                  AND Business_Owner_ID = ?
+            ");
+
+            if (!$placeStmt) {
+                throw new Exception($conn->error);
+            }
+
+            $placeStmt->bind_param(
+                "sssssssii",
+                $businessName,
+                $businessType,
+                $businessSize,
+                $businessLocation,
+                $businessHours,
+                $businessDescription,
+                $businessShortDescription,
+                $business['Place_ID'],
+                $ownerID
+            );
+
+            if (!$placeStmt->execute()) {
+                throw new Exception($placeStmt->error);
+            }
+
+            if ($placeStmt->affected_rows === 0) {
+
+                $verifyStmt = $conn->prepare("
+                    SELECT Place_ID
+                    FROM places
+                    WHERE Place_ID = ?
+                      AND Business_Owner_ID = ?
+                    LIMIT 1
+                ");
+
+                if (!$verifyStmt) {
+                    throw new Exception($conn->error);
+                }
+
+                $verifyStmt->bind_param(
+                    "ii",
+                    $business['Place_ID'],
+                    $ownerID
+                );
+
+                if (!$verifyStmt->execute()) {
+                    throw new Exception($verifyStmt->error);
+                }
+
+                $verifyStmt->store_result();
+                $businessExists = ($verifyStmt->num_rows > 0);
+                $verifyStmt->close();
+
+                if (!$businessExists) {
+                    throw new Exception('Business record was not found.');
+                }
+            }
+
+            $placeStmt->close();
+
+            // Update phone number in business_owners only
+            $ownerStmt = $conn->prepare("
+                UPDATE business_owners
+                SET Phone = ?
+                WHERE Business_Owner_ID = ?
+            ");
+
+            if (!$ownerStmt) {
+                throw new Exception($conn->error);
+            }
+
+            $ownerStmt->bind_param(
+                "si",
+                $businessPhone,
+                $ownerID
+            );
+
+            if (!$ownerStmt->execute()) {
+                throw new Exception($ownerStmt->error);
+            }
+
+            $ownerStmt->close();
+
+            if (!$conn->commit()) {
+                throw new Exception('Could not save changes.');
+            }
+
+            $transactionStarted = false;
+
+            $_SESSION['business_owner_phone'] = $businessPhone;
+
+            $successMessage = 'Your business information has been updated successfully.';
+
+            $business['Name'] = $businessName;
+            $business['Place_Type'] = $businessType;
+            $business['Business_Size'] = $businessSize;
+            $business['Location'] = $businessLocation;
+            $business['Phone'] = $businessPhone;
+            $business['Opening_Hours'] = $businessHours;
+            $business['Description'] = $businessDescription;
+            $business['Short_Description'] = $businessShortDescription;
+
+        } catch (Throwable $e) {
+
+            if ($transactionStarted) {
+                $conn->rollback();
+            }
+
+            error_log("Business Update Error: " . $e->getMessage());
+
+            $errorMessage = 'Unable to save changes. Please try again.';
+        }
+    }
+}
+
+// Keep submitted values visible if validation or saving fails
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $errorMessage !== '') {
+    $business['Name'] = $_POST['business-name'] ?? $business['Name'];
+    $business['Place_Type'] = $_POST['business-type'] ?? $business['Place_Type'];
+    $business['Business_Size'] = $_POST['business-size'] ?? $business['Business_Size'];
+    $business['Location'] = $_POST['business-location'] ?? $business['Location'];
+    $business['Phone'] = $_POST['business-phone'] ?? $business['Phone'];
+    $business['Opening_Hours'] = $_POST['business-hours'] ?? $business['Opening_Hours'];
+    $business['Description'] = $_POST['business-description'] ?? $business['Description'];
+    $business['Short_Description'] = $_POST['short-description'] ?? $business['Short_Description'];
 }
 ?>
 
@@ -178,7 +387,7 @@ if ($ownerID > 0) {
         </div>
         <div class="home-account-links">
             <a href="business-owner-account.php" class="home-signup" id="account-button">
-                <?php echo htmlspecialchars($ownerName); ?>
+                <?php echo htmlspecialchars($ownerName, ENT_QUOTES, 'UTF-8'); ?>
             </a>
             <a href="business-owner-index.php" class="home-small-logo">
                 <img src="images/logo.png" alt="Logo">
@@ -206,69 +415,103 @@ if ($ownerID > 0) {
 
                 <div class="business-card-body">
                     <h3 class="details-heading">Business Information</h3>
-                    <form id="business-edit-form">
+
+                    <?php if ($errorMessage !== ''): ?>
+                        <div class="registration-error">
+                            <?php echo htmlspecialchars($errorMessage, ENT_QUOTES, 'UTF-8'); ?>
+                        </div>
+                    <?php endif; ?>
+
+                    <?php if ($successMessage !== ''): ?>
+                        <div style="margin-bottom:20px;padding:12px 15px;border-radius:9px;background:#eaf6ed;border:1px solid #c8e5ce;color:#216b38;font-size:14px;">
+                            <?php echo htmlspecialchars($successMessage, ENT_QUOTES, 'UTF-8'); ?>
+                        </div>
+                    <?php endif; ?>
+
+                    <form id="business-edit-form" method="POST" action="business-owner-edit.php">
                         <div class="business-form-grid">
+
                             <div class="business-field">
                                 <label for="business-name">Business Name</label>
                                 <input type="text" id="business-name" name="business-name"
-                                       value="<?php echo htmlspecialchars($business['Name']); ?>"
+                                       value="<?php echo htmlspecialchars($business['Name'], ENT_QUOTES, 'UTF-8'); ?>"
                                        placeholder="Enter your business name" required>
                             </div>
+
                             <div class="business-field">
                                 <label for="business-type">Business Type</label>
                                 <select id="business-type" name="business-type" required>
                                     <option value="">Select business type</option>
-                                    <?php
-                                    $types = ['Restaurant', 'Café', 'Hotel', 'Shop', 'Other'];
-                                    foreach ($types as $type):
-                                    ?>
-                                        <option value="<?php echo htmlspecialchars($type); ?>"
+                                    <?php foreach ($allowedTypes as $type): ?>
+                                        <option value="<?php echo htmlspecialchars($type, ENT_QUOTES, 'UTF-8'); ?>"
                                             <?php echo ($business['Place_Type'] === $type) ? 'selected' : ''; ?>>
-                                            <?php echo htmlspecialchars($type); ?>
+                                            <?php echo htmlspecialchars($type, ENT_QUOTES, 'UTF-8'); ?>
                                         </option>
                                     <?php endforeach; ?>
                                 </select>
                             </div>
+
                             <div class="business-field">
                                 <label for="business-size">Business Size</label>
-                                <select id="business-size" name="business-size">
+                                <select id="business-size" name="business-size" required>
                                     <option value="">Select business size</option>
-                                    <?php foreach (['Small', 'Medium', 'Large'] as $size): ?>
-                                        <option value="<?php echo htmlspecialchars($size); ?>"
-                                            <?php echo ($business['Business_Size'] === $size) ? 'selected' : ''; ?>>
-                                            <?php echo htmlspecialchars($size); ?>
+                                    <?php
+                                    $sizes = ['Small', 'Medium', 'Large'];
+
+                                    if (
+                                        $business['Business_Size'] !== '' &&
+                                        !in_array($business['Business_Size'], $sizes, true)
+                                    ) {
+                                        $sizes[] = $business['Business_Size'];
+                                    }
+
+                                    foreach ($sizes as $size):
+                                    ?>
+                                        <option value="<?php echo htmlspecialchars($size, ENT_QUOTES, 'UTF-8'); ?>"
+                                            <?php echo (strtolower($business['Business_Size']) === strtolower($size)) ? 'selected' : ''; ?>>
+                                            <?php echo htmlspecialchars($size, ENT_QUOTES, 'UTF-8'); ?>
                                         </option>
                                     <?php endforeach; ?>
                                 </select>
                             </div>
+
                             <div class="business-field">
                                 <label for="business-location">Business Location</label>
                                 <input type="text" id="business-location" name="business-location"
-                                       value="<?php echo htmlspecialchars($business['Location']); ?>"
-                                       placeholder="Enter business location">
+                                       value="<?php echo htmlspecialchars($business['Location'], ENT_QUOTES, 'UTF-8'); ?>"
+                                       placeholder="Enter business location" required>
                             </div>
+
                             <div class="business-field">
                                 <label for="business-phone">Contact Number</label>
                                 <input type="tel" id="business-phone" name="business-phone"
-                                       value="<?php echo htmlspecialchars($business['phone']); ?>"
-                                       placeholder="Enter contact number">
+                                       value="<?php echo htmlspecialchars($business['Phone'], ENT_QUOTES, 'UTF-8'); ?>"
+                                       placeholder="Enter contact number" required>
                             </div>
+
                             <div class="business-field">
                                 <label for="business-hours">Opening Hours</label>
                                 <input type="text" id="business-hours" name="business-hours"
-                                       value="<?php echo htmlspecialchars($business['Opening_Hours']); ?>"
+                                       value="<?php echo htmlspecialchars($business['Opening_Hours'], ENT_QUOTES, 'UTF-8'); ?>"
                                        placeholder="Example: 9:00 AM - 11:00 PM">
                             </div>
+
+                            <div class="business-field full-width">
+                                <label for="short-description">Short Description</label>
+                                <textarea id="short-description" name="short-description"
+                                          placeholder="Write a short description for your business"><?php echo htmlspecialchars($business['Short_Description'], ENT_QUOTES, 'UTF-8'); ?></textarea>
+                            </div>
+
                             <div class="business-field full-width">
                                 <label for="business-description">Business Description</label>
                                 <textarea id="business-description" name="business-description"
-                                          placeholder="Write a short description about your business"><?php echo htmlspecialchars($business['Description']); ?></textarea>
+                                          placeholder="Write a description about your business"><?php echo htmlspecialchars($business['Description'], ENT_QUOTES, 'UTF-8'); ?></textarea>
                             </div>
+
                         </div>
 
                         <div class="business-actions">
-                            <button type="button" class="business-button"
-                                onclick="alert('Saving information will be connected to the database in a later step.')">
+                            <button type="submit" class="business-button">
                                 ✓ Save Changes
                             </button>
                             <a href="business-owner-my-business.php" class="business-button secondary">Cancel</a>
@@ -324,6 +567,6 @@ if ($ownerID > 0) {
     </button>
 
     <!-- Main JavaScript -->
-<script src="script.js?v=2"></script>
+    <script src="script.js?v=2"></script>
 </body>
 </html>
