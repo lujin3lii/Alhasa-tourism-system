@@ -102,10 +102,6 @@ function trip_time_minutes($time) {
 
 /*
  * Check whether a place is open during the proposed visit.
- * Recognized examples:
- * 12:00 AM - 6:00 AM, 4:00 PM - 12:00 AM
- * Closed on Friday
- *
  * Unknown opening-hours formats are left eligible rather than
  * incorrectly excluding a place.
  */
@@ -166,7 +162,6 @@ function trip_place_is_open($openingHours, $date, $start, $end) {
 
         if ($open === null || $close === null) continue;
 
-        /* Midnight closing time. */
         if ($close === 0 && $open > 0) $close = 1440;
 
         if ($startMinutes >= $open && $endMinutes <= $close) {
@@ -350,7 +345,6 @@ $_SESSION['trip_survey'] = $preferences;
 
 /*
  * Use a submitted trip date if one exists.
- * The current survey does not require a new database question.
  * If no date is submitted, the trip starts today.
  */
 $tripStartDate = $_POST['trip_start_date'] ?? date('Y-m-d');
@@ -388,6 +382,7 @@ while ($row = $result->fetch_assoc()) {
         'location' => $row['Location'],
         'opening_hours' => $row['Opening_Hours'],
         'website' => $row['Website'],
+        'categories' => [],
         'seasonal_events' => []
     ];
 }
@@ -395,6 +390,44 @@ while ($row = $result->fetch_assoc()) {
 if (!$places) {
     trip_fail('There are no published places yet. Publish places in the Places table and try again.');
 }
+
+/*
+ * Load categories linked to each place.
+ * The place_categories table connects Place_ID with Category.
+ */
+$categoryResult = $conn->query("
+    SELECT Place_ID, Category
+    FROM place_categories
+    WHERE Category IS NOT NULL
+      AND TRIM(Category) <> ''
+");
+
+if (!$categoryResult) {
+    trip_fail('Could not load place categories: ' . $conn->error);
+}
+
+$categoryMap = [];
+
+while ($categoryRow = $categoryResult->fetch_assoc()) {
+    $categoryPlaceId = (int)$categoryRow['Place_ID'];
+    $categoryName = trim((string)$categoryRow['Category']);
+
+    if ($categoryName !== '') {
+        $categoryMap[$categoryPlaceId][] = $categoryName;
+    }
+}
+
+/* Attach each place's categories to its place data. */
+foreach ($places as &$place) {
+    $placeId = $place['place_id'];
+
+    if (isset($categoryMap[$placeId])) {
+        $place['categories'] = array_values(
+            array_unique($categoryMap[$placeId])
+        );
+    }
+}
+unset($place);
 
 /* Load seasonal event dates using the existing seasonal_events table. */
 $seasonalResult = $conn->query("
@@ -434,7 +467,7 @@ for ($day = 1; $day <= $days; $day++) {
     );
 }
 
-/* Build fallback candidates based on survey preferences. */
+/* Build fallback candidates based on survey preferences and place categories. */
 $rankedPlaces = $places;
 
 $keywords = [];
@@ -453,19 +486,53 @@ foreach ($answersForAI as $answer) {
     }
 }
 
+$keywords = array_values(array_unique($keywords));
+
 foreach ($rankedPlaces as &$place) {
     $placeText = mb_strtolower(
         $place['name'] . ' ' .
         $place['type'] . ' ' .
         $place['description'] . ' ' .
-        $place['location'],
+        $place['location'] . ' ' .
+        implode(' ', $place['categories']),
         'UTF-8'
     );
 
     $score = 0;
 
     foreach ($keywords as $keyword) {
-        if (mb_strpos($placeText, $keyword) !== false) $score++;
+        if (mb_strpos($placeText, $keyword) !== false) {
+            $score++;
+        }
+    }
+
+    /*
+     * Give an additional score when a category from place_categories
+     * matches a word or phrase in the tourist's selected answers.
+     */
+    foreach ($place['categories'] as $category) {
+        $category = mb_strtolower(trim((string)$category), 'UTF-8');
+
+        if ($category === '') continue;
+
+        foreach ($answersForAI as $answer) {
+            foreach ($answer['answers'] as $selectedAnswer) {
+                $selectedAnswer = mb_strtolower(
+                    trim((string)$selectedAnswer),
+                    'UTF-8'
+                );
+
+                if (
+                    $selectedAnswer !== '' &&
+                    (
+                        mb_strpos($selectedAnswer, $category) !== false ||
+                        mb_strpos($category, $selectedAnswer) !== false
+                    )
+                ) {
+                    $score += 5;
+                }
+            }
+        }
     }
 
     $place['_score'] = $score;
@@ -507,7 +574,6 @@ $createFallbackPlan = function () use (
         foreach ($times as $time) {
             $chosen = null;
 
-            /* Prefer a different place type in the same day. */
             foreach ([true, false] as $preferDifferentType) {
                 foreach ($rankedPlaces as $place) {
                     $id = $place['place_id'];
@@ -551,7 +617,7 @@ $createFallbackPlan = function () use (
                 'start_time' => $time[0],
                 'end_time' => $time[1],
                 'reason_chosen' =>
-                    'Selected based on your survey preferences, opening hours and seasonal availability.'
+                    'Selected based on your survey preferences, place categories, opening hours and seasonal availability.'
             ];
 
             $usedPlaces[$id] = true;
@@ -562,7 +628,7 @@ $createFallbackPlan = function () use (
 
     return [
         'title' => 'Your Personalized Al-Ahsa Trip',
-        'intro' => 'A trip planned using your survey answers, available published places and their opening times.',
+        'intro' => 'A trip planned using your survey answers, place categories, available published places and their opening times.',
         'days' => array_values($dayPlans)
     ];
 };
@@ -590,6 +656,10 @@ Rules:
 - Never invent places or IDs.
 - Do not repeat places.
 - Respect the survey answers.
+- Use the categories supplied for each place from the place_categories database table.
+- Compare the tourist's selected survey answers with each place's categories.
+- Give priority to places whose categories match the tourist's interests.
+- Categories are additional matching information; do not ignore the survey answers.
 - Use 24-hour HH:MM times.
 - Respect the opening_hours of each place.
 - Do not schedule a place outside its opening hours.
@@ -631,14 +701,14 @@ Trip duration: {$days} days.
 Survey answers:
 " . json_encode($answersForAI, JSON_UNESCAPED_UNICODE) . "
 
-Published places:
+Published places with their database categories:
 " . json_encode($places, JSON_UNESCAPED_UNICODE);
 
     $payload = [
         'systemInstruction' => [
             'parts' => [
                 [
-                    'text' => 'You are an Al-Ahsa tourism planner. Use only supplied database places and return valid JSON.'
+                    'text' => 'You are an Al-Ahsa tourism planner. Use only supplied database places and return valid JSON. Match the tourist survey preferences with the supplied place categories.'
                 ]
             ]
         ],
@@ -811,10 +881,6 @@ foreach ($plan['days'] as $day) {
 
         $type = strtolower(trim((string)$place['type']));
 
-        /*
-         * Prefer variety. If another place of a different type is
-         * available, the fallback step below can fill the slot.
-         */
         $cleanItems[] = [
             'place_id' => $placeId,
             'start_time' => $start,
@@ -925,7 +991,7 @@ for ($dayNumber = 1; $dayNumber <= $days; $dayNumber++) {
             'start_time' => $timeSlot[0],
             'end_time' => $timeSlot[1],
             'reason_chosen' =>
-                'Added based on your survey preferences, opening hours and seasonal availability.'
+                'Added based on your survey preferences, place categories, opening hours and seasonal availability.'
         ];
 
         $used[$candidateId] = true;
