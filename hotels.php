@@ -37,7 +37,7 @@ function e($value) {
     <!-- Sidebar -->
     <nav class="sidebar" id="sidebar">
         <div class="sidebar-brand">
-            <a href="index.html">
+            <a href="index.php">
                 <img src="images/logo.png"
                      alt="Al-Ahsa Vision Hub"
                      class="sidebar-logo">
@@ -251,7 +251,7 @@ function e($value) {
             title="AI Assistant">
     </button>
 
-    <script src="script.js"></script>
+<script src="script.js?v=2"></script>
 
     <!-- Footer -->
     <footer class="site-footer">

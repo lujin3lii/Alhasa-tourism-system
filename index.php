@@ -154,9 +154,7 @@ session_start();
                     </div>
                 </div>
 
-                <a href="About.html" class="home-text-link">
-                    Learn More About Us →
-                </a>
+               
             </div>
 
             <div class="home-intro-image">
@@ -295,7 +293,7 @@ session_start();
                     and make your business easier to find.
                 </p>
 
-                <a href="business-owner-registration.html" class="home-btn home-btn-light">
+                <a href="business-owner-login.php" class="home-btn home-btn-light">
                     Join Our Community →
                 </a>
             </div>
@@ -313,7 +311,7 @@ session_start();
                 </p>
             </div>
 
-            <a href="About.html" class="home-btn home-btn-primary">
+            <a href="About.php" class="home-btn home-btn-primary">
                 About Us →
             </a>
         </section>
@@ -328,8 +326,7 @@ session_start();
     </button>
 
     <!-- Shared JavaScript -->
-    <script src="script.js"></script>
-
+<script src="script.js?v=2"></script>
     <!-- Footer -->
     <footer class="site-footer">
         <div class="site-footer-main">

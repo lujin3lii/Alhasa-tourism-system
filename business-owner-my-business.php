@@ -2,8 +2,17 @@
 session_start();
 require_once 'db.php';
 
-$ownerID = (int) ($_SESSION['business_owner_id'] ?? 0);
+/* Check Business Owner Login */
+if (empty($_SESSION['business_owner_id'])) {
+    header("Location: business-owner-login.php");
+    exit;
+}
+
+$ownerID = (int) $_SESSION['business_owner_id'];
 $ownerName = $_SESSION['business_owner_name'] ?? 'My Account';
+
+$businessFound = false;
+$loadError = '';
 
 $business = [
     'Name' => '',
@@ -13,7 +22,9 @@ $business = [
     'Description' => ''
 ];
 
-if ($ownerID > 0) {
+/* Fetch Current Business Owner's Business */
+try {
+
     $stmt = $conn->prepare("
         SELECT Name, Place_Type, Business_Size, Location, Description
         FROM places
@@ -21,40 +32,58 @@ if ($ownerID > 0) {
         LIMIT 1
     ");
 
-    if ($stmt) {
-        $stmt->bind_param("i", $ownerID);
-        $stmt->execute();
-
-        $stmt->bind_result(
-            $name,
-            $type,
-            $size,
-            $location,
-            $description
-        );
-
-        if ($stmt->fetch()) {
-            $business = [
-                'Name' => $name ?? '',
-                'Place_Type' => $type ?? '',
-                'Business_Size' => $size ?? '',
-                'Location' => $location ?? '',
-                'Description' => $description ?? ''
-            ];
-        }
-
-        $stmt->close();
+    if (!$stmt) {
+        throw new RuntimeException('Unable to prepare business query.');
     }
+
+    $stmt->bind_param("i", $ownerID);
+    $stmt->execute();
+
+    $stmt->bind_result(
+        $name,
+        $type,
+        $size,
+        $location,
+        $description
+    );
+
+    if ($stmt->fetch()) {
+
+        $businessFound = true;
+
+        $business = [
+            'Name' => $name ?? '',
+            'Place_Type' => $type ?? '',
+            'Business_Size' => $size ?? '',
+            'Location' => $location ?? '',
+            'Description' => $description ?? ''
+        ];
+    }
+
+    $stmt->close();
+
+} catch (Throwable $e) {
+
+    error_log('My Business page error: ' . $e->getMessage());
+
+    $loadError = 'Unable to load your business information. Please try again.';
 }
 
+/* Escape Output */
 function displayBusinessValue($value, $emptyText) {
-    if (trim((string)$value) === '') {
+
+    if (trim((string) $value) === '') {
+
         return '<span class="empty-value">' .
-            htmlspecialchars($emptyText) .
+            htmlspecialchars($emptyText, ENT_QUOTES, 'UTF-8') .
             '</span>';
     }
 
-    return htmlspecialchars($value);
+    return htmlspecialchars(
+        (string) $value,
+        ENT_QUOTES,
+        'UTF-8'
+    );
 }
 ?>
 
@@ -294,7 +323,22 @@ function displayBusinessValue($value, $emptyText) {
             line-height: 1.8;
         }
 
+        .account-message {
+            margin-bottom: 20px;
+            padding: 14px 18px;
+            border-radius: 10px;
+            font-size: 14px;
+            line-height: 1.7;
+        }
+
+        .account-message.error {
+            color: #9b2525;
+            background: #fff0f0;
+            border: 1px solid #edc4c4;
+        }
+
         @media (max-width: 600px) {
+
             .business-page {
                 padding: 105px 15px 35px;
             }
@@ -357,6 +401,7 @@ function displayBusinessValue($value, $emptyText) {
     <nav class="sidebar" id="sidebar">
 
         <div class="sidebar-brand">
+
             <a href="business-owner-index.php">
                 <img src="images/logo.png"
                      alt="Al-Ahsa Vision Hub"
@@ -364,7 +409,9 @@ function displayBusinessValue($value, $emptyText) {
             </a>
 
             <h2>Al-Ahsa <span>Vision Hub</span></h2>
+
             <p>Business Owner Portal</p>
+
         </div>
 
         <div class="sidebar-links">
@@ -419,7 +466,7 @@ function displayBusinessValue($value, $emptyText) {
             <a href="business-owner-account.php"
                class="home-signup"
                id="account-button">
-                <?php echo htmlspecialchars($ownerName); ?>
+                <?php echo htmlspecialchars($ownerName, ENT_QUOTES, 'UTF-8'); ?>
             </a>
 
             <a href="business-owner-index.php" class="home-small-logo">
@@ -466,105 +513,143 @@ function displayBusinessValue($value, $emptyText) {
                     </div>
 
                     <div class="business-title">
+
                         <h2>Business Information</h2>
 
                         <p>
                             Your business details in
                             Al-Ahsa Vision Hub.
                         </p>
+
                     </div>
 
                 </div>
 
                 <div class="business-card-body">
 
-                    <h3 class="details-heading">
-                        Business Details
-                    </h3>
+                    <?php if ($loadError !== ''): ?>
 
-                    <div class="business-details-grid">
-
-                        <div class="detail-item">
-                            <span class="detail-label">
-                                Business Name
-                            </span>
-
-                            <span class="detail-value">
-                                <?php echo displayBusinessValue(
-                                    $business['Name'],
-                                    'No business information available yet'
-                                ); ?>
-                            </span>
+                        <div class="account-message error">
+                            <?php echo htmlspecialchars(
+                                $loadError,
+                                ENT_QUOTES,
+                                'UTF-8'
+                            ); ?>
                         </div>
 
-                        <div class="detail-item">
-                            <span class="detail-label">
-                                Business Type
-                            </span>
+                    <?php elseif ($businessFound): ?>
 
-                            <span class="detail-value">
-                                <?php echo displayBusinessValue(
-                                    $business['Place_Type'],
-                                    'Not provided'
-                                ); ?>
-                            </span>
+                        <h3 class="details-heading">
+                            Business Details
+                        </h3>
+
+                        <div class="business-details-grid">
+
+                            <div class="detail-item">
+
+                                <span class="detail-label">
+                                    Business Name
+                                </span>
+
+                                <span class="detail-value">
+                                    <?php echo displayBusinessValue(
+                                        $business['Name'],
+                                        'Not provided'
+                                    ); ?>
+                                </span>
+
+                            </div>
+
+                            <div class="detail-item">
+
+                                <span class="detail-label">
+                                    Business Type
+                                </span>
+
+                                <span class="detail-value">
+                                    <?php echo displayBusinessValue(
+                                        $business['Place_Type'],
+                                        'Not provided'
+                                    ); ?>
+                                </span>
+
+                            </div>
+
+                            <div class="detail-item">
+
+                                <span class="detail-label">
+                                    Business Size
+                                </span>
+
+                                <span class="detail-value">
+                                    <?php echo displayBusinessValue(
+                                        $business['Business_Size'],
+                                        'Not provided'
+                                    ); ?>
+                                </span>
+
+                            </div>
+
+                            <div class="detail-item">
+
+                                <span class="detail-label">
+                                    Business Location
+                                </span>
+
+                                <span class="detail-value">
+                                    <?php echo displayBusinessValue(
+                                        $business['Location'],
+                                        'Not provided'
+                                    ); ?>
+                                </span>
+
+                            </div>
+
+                            <div class="detail-item full-width">
+
+                                <span class="detail-label">
+                                    Business Description
+                                </span>
+
+                                <span class="detail-value">
+                                    <?php echo displayBusinessValue(
+                                        $business['Description'],
+                                        'No description has been added yet.'
+                                    ); ?>
+                                </span>
+
+                            </div>
+
                         </div>
 
-                        <div class="detail-item">
-                            <span class="detail-label">
-                                Business Size
-                            </span>
+                        <!-- Action Buttons -->
+                        <div class="business-actions">
 
-                            <span class="detail-value">
-                                <?php echo displayBusinessValue(
-                                    $business['Business_Size'],
-                                    'Not provided'
-                                ); ?>
-                            </span>
+                            <a href="business-owner-edit.php"
+                               class="business-button">
+                                ✎ Edit Business Information
+                            </a>
+
+                            <a href="business-owner-photos.php"
+                               class="business-button secondary">
+                                ▧ Manage Photos
+                            </a>
+
                         </div>
 
-                        <div class="detail-item">
-                            <span class="detail-label">
-                                Business Location
-                            </span>
+                    <?php else: ?>
 
-                            <span class="detail-value">
-                                <?php echo displayBusinessValue(
-                                    $business['Location'],
-                                    'Not provided'
-                                ); ?>
-                            </span>
-                        </div>
+                        <h3 class="details-heading">
+                            No Business Found
+                        </h3>
 
-                        <div class="detail-item full-width">
-                            <span class="detail-label">
-                                Business Description
-                            </span>
+                        <p style="color: #68796e; font-size: 14px; line-height: 1.8;">
+                            No business information is currently associated
+                            with your account. Please contact the administrator
+                            if you believe this is a mistake.
+                        </p>
 
-                            <span class="detail-value">
-                                <?php echo displayBusinessValue(
-                                    $business['Description'],
-                                    'No description has been added yet.'
-                                ); ?>
-                            </span>
-                        </div>
-
-                    </div>
-
-                    <!-- Action Buttons -->
-                    <div class="business-actions">
-
-                        <a href="business-owner-edit.php"
-                           class="business-button">
-                            ✎ Edit Business Information
-                        </a>
-
-                        <a href="business-owner-photos.php"
-                           class="business-button secondary">
-                            ▧ Manage Photos
-                        </a>
-
-                    </div>
+                    <?php endif; ?>
 
                 </div>
 
@@ -579,6 +664,7 @@ function displayBusinessValue($value, $emptyText) {
                 </div>
 
                 <div>
+
                     <h3>Keep Your Information Updated</h3>
 
                     <p>
@@ -586,6 +672,7 @@ function displayBusinessValue($value, $emptyText) {
                         and description are accurate so visitors
                         can learn more about your business.
                     </p>
+
                 </div>
 
             </section>
@@ -615,7 +702,9 @@ function displayBusinessValue($value, $emptyText) {
             </div>
 
             <div class="site-footer-contact">
+
                 <h4>Contact Us</h4>
+
                 <p>05123546798</p>
 
                 <p>
@@ -633,13 +722,17 @@ function displayBusinessValue($value, $emptyText) {
                         𝕏 X (Twitter)
                     </a>
                 </p>
+
             </div>
 
         </div>
 
         <div class="site-footer-bottom">
+
             <p>©️ 2026 Al-Ahsa Vision Hub. All rights reserved.</p>
+
             <p>Explore Al-Ahsa, experience its beauty.</p>
+
         </div>
 
     </footer>
@@ -653,7 +746,7 @@ function displayBusinessValue($value, $emptyText) {
     </button>
 
     <!-- Main JavaScript -->
-    <script src="script.js"></script>
+    <script src="script.js?v=2"></script>
 
 </body>
 </html>
