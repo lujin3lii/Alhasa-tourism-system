@@ -16,7 +16,7 @@ function respond($success, $reply, $results = []) {
 
 try {
 
-    $basePath = 'C:/xampp_new/htdocs/Alhasa-tourism-system';
+    $basePath = __DIR__;
 
     require_once $basePath . '/db.php';
 
